@@ -1,0 +1,170 @@
+diff --git a/runtime/metal/MetalBackend.hpp b/runtime/metal/MetalBackend.hpp
+index b221a74..713af57 100644
+--- a/runtime/metal/MetalBackend.hpp
++++ b/runtime/metal/MetalBackend.hpp
+@@ -21,6 +21,10 @@
+ 
+ namespace splash::metal {
+ 
++// Whether overlay.metal lies beside the engine binary: the uniform Q4_K kernels (gguf_decode_sgf_q4k_u8_*), which macOS
++// compiles at the first use, as the metallib does not hold them.
++[[nodiscard]] bool overlayKernels();
++
+ enum class BufferStorage {
+   Shared,
+   Private,
+diff --git a/runtime/metal/MetalBackend.mm b/runtime/metal/MetalBackend.mm
+index 0eadf19..f35a661 100644
+--- a/runtime/metal/MetalBackend.mm
++++ b/runtime/metal/MetalBackend.mm
+@@ -353,6 +353,27 @@ NSUInteger apple7Or8ThreadLimit(std::string_view name) noexcept {
+     return 0;
+ }
+ 
++// The uniform Q4_K kernels, from overlay.metal beside the engine binary.
++NSString *overlayPath() {
++    return [NSBundle.mainBundle.executablePath.stringByDeletingLastPathComponent
++        stringByAppendingPathComponent:@"overlay.metal"];
++}
++
++id<MTLLibrary> overlayLibrary(id<MTLDevice> device) {
++    static id<MTLLibrary> library = [&]() -> id<MTLLibrary> {
++        NSError *error = nil;
++        NSString *text = [NSString stringWithContentsOfFile:overlayPath() encoding:NSUTF8StringEncoding error:&error];
++        if (!text) throw MetalBackendError("unable to read overlay.metal: " + errorDescription(error));
++        MTLCompileOptions *options = [MTLCompileOptions new];
++        options.languageVersion = MTLLanguageVersion4_0;
++        id<MTLLibrary> made = [device newLibraryWithSource:text options:options error:&error];
++        if (!made) throw MetalBackendError("unable to compile overlay.metal: " + errorDescription(error));
++        fprintf(stderr, "Uniform Q4_K kernels compiled from overlay.metal\n");
++        return made;
++    }();
++    return library;
++}
++
+ // The pipeline of function `name` of `source` at these function constants,
+ // and with `stagedExpertTiles` (an instrumented backend's,
+ // BackendInstrumentation::stageExpertTiles) kMoeStagedOnly true where the
+@@ -377,6 +398,7 @@ id<MTLComputePipelineState> createPipeline(id<MTLDevice> device, id<MTLLibrary>
+                                            std::string_view name, std::span<const uint32_t> constants,
+                                            [[maybe_unused]] bool stagedExpertTiles, bool apple7Or8) {
+     NSString *key = checkedNSString(name, "pipeline name");
++    if (name.starts_with("gguf_decode_sgf_q4k_u8_")) source = overlayLibrary(device);
+     if (apple7Or8) {
+         NSString *apple7 = [key stringByAppendingString:@"_apple7"];
+         if ([source.functionNames containsObject:apple7]) key = apple7;
+@@ -2308,6 +2330,11 @@ void SharedEvent::notify(uint64_t value, std::function<void()> callback) const {
+                            block:^(id<MTLSharedEvent>, uint64_t) { callback(); }];
+ }
+ 
++bool overlayKernels() {
++    static const bool found = [NSFileManager.defaultManager fileExistsAtPath:overlayPath()];
++    return found;
++}
++
+ MetalBuffer::MetalBuffer() = default;
+ MetalBuffer::~MetalBuffer() = default;
+ MetalBuffer::MetalBuffer(const MetalBuffer &) = default;
+diff --git a/runtime/ops/LinearGguf.cpp b/runtime/ops/LinearGguf.cpp
+index b1768de..fefaeaa 100644
+--- a/runtime/ops/LinearGguf.cpp
++++ b/runtime/ops/LinearGguf.cpp
+@@ -6,6 +6,7 @@
+ #include "metal/abi/HyperConnection.h"
+ #include "ops/BufferExtent.hpp"
+ #include "ops/KernelSelection.hpp"
++#include "ops/UniformQ4K.hpp"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -818,7 +819,12 @@ void Linear::addGgufRegisterMma(metal::CommandGraph &graph, const LinearBuffers
+   if (b.prepared.layout != LinearInput::Table16F || !b.prepared.source.sameView(b.input))
+     graph.add("decode_linear_gguf_prepare_f", {b.input, b.scratch.input, b.scratch.sums}, k, {k / 32, lanes, 1},
+               {128, 1, 1});
+-  const std::string prefix = "gguf_decode_sgf_", suffix = config.eightRowQ4k ? "_r8" : "_l" + std::to_string(lanes);
++  const auto oneScale = [](const Projection &q) {
++    return std::ranges::all_of(q.blocks().segments, [](const QuantizedSegment &s) { return s.oneScaleQ4k(); });
++  };
++  const bool uniform = config.eightRowQ4k && metal::overlayKernels() && oneScale(p) && (!gate || oneScale(*gate));
++  const std::string prefix = "gguf_decode_sgf_",
++                    suffix = uniform ? "_u8" : config.eightRowQ4k ? "_r8" : "_l" + std::to_string(lanes);
+   const auto [partials, counters] = splitScratch(b, config.splits);
+   if (config.oneGateUpPass) {
+     if (segments.size() != 1 || gate->blocks().segments.size() != 1)
+@@ -1202,6 +1208,16 @@ void requireSegmentPlanes(const QuantizedSegment &segment, std::string_view what
+   requireBytes(segment.meta, planeBytes(units, rowUnits, format.meta_bytes), name + " meta");
+ }
+ 
++bool QuantizedSegment::oneScaleQ4k() const {
++  int8_t known = oneScale->load(std::memory_order_acquire);
++  if (known < 0) {
++    known = kernelFormat() == GGUF_FMT_Q4K && layout == Layout::Planes &&
++            oneScaleHeaders(meta.contents(), uint64_t{outputSize} * inputSize / 256 * 16);
++    oneScale->store(known, std::memory_order_release);
++  }
++  return known;
++}
++
+ QuantizedSegment QuantizedSegment::planes(uint32_t formatId, uint32_t outputSize, uint32_t inputSize,
+                                           metal::MetalBuffer plane0, metal::MetalBuffer plane1,
+                                           metal::MetalBuffer meta) {
+diff --git a/runtime/ops/UniformQ4K.hpp b/runtime/ops/UniformQ4K.hpp
+new file mode 100644
+index 0000000..851e49c
+--- /dev/null
++++ b/runtime/ops/UniformQ4K.hpp
+@@ -0,0 +1,25 @@
++#pragma once
++
++// Q4_K blocks whose eight groups share one scale code and one min code (uniform-q4k-metal).
++#include <cstdint>
++
++namespace splash::ops {
++
++// The three code words of a block_q4_K's header, after d and dmin. True exactly where the eight 6-bit scale codes are
++// equal and the eight 6-bit min codes are: tests/header_test.cpp.
++[[nodiscard]] constexpr bool oneScaleHeader(uint32_t scales, uint32_t mins, uint32_t upper) noexcept {
++  const uint32_t s = scales & 63u, m = mins & 63u;
++  return scales == (s | (s >> 4) << 6) * 0x01010101u && mins == (m | (m >> 4) << 6) * 0x01010101u &&
++         upper == ((s & 15u) | (m & 15u) << 4) * 0x01010101u;
++}
++
++// Every header of a loaded tensor, 16 bytes a block.
++[[nodiscard]] inline bool oneScaleHeaders(const void *meta, uint64_t bytes) noexcept {
++  const auto *h = static_cast<const uint32_t *>(meta);
++  if (!h || !bytes || bytes % 16) return false;
++  for (const uint32_t *end = h + bytes / 4; h != end; h += 4)
++    if (!oneScaleHeader(h[1], h[2], h[3])) return false;
++  return true;
++}
++
++} // namespace splash::ops
+diff --git a/runtime/ops/Weights.hpp b/runtime/ops/Weights.hpp
+index e6fab10..da4cbcf 100644
+--- a/runtime/ops/Weights.hpp
++++ b/runtime/ops/Weights.hpp
+@@ -5,11 +5,13 @@
+ #include "metal/abi/QuantFormat.h"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <compare>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstring>
+ #include <initializer_list>
++#include <memory>
+ #include <optional>
+ #include <span>
+ #include <stdexcept>
+@@ -139,6 +141,10 @@ struct QuantizedSegment final {
+     Whole = 0, Uniform = GGUF_FMT_Q4K_UNIFORM, Split = GGUF_FMT_SPLIT, Leading = GGUF_FMT_LEADING
+   };
+   Codes codes = Codes::Whole;
++  // Whether every block of a Q4_K tensor holds one scale and one min code. Reads all of the loaded headers at the first
++  // call; copies share the answer. Memory the host cannot read counts as no.
++  [[nodiscard]] bool oneScaleQ4k() const;
++  std::shared_ptr<std::atomic<int8_t>> oneScale = std::make_shared<std::atomic<int8_t>>(int8_t{-1});
+   // Of split planes: fp32 [outputSize], as gguf_split_norms writes them.
+   metal::MetalBuffer norms{};
+   [[nodiscard]] uint32_t kernelFormat() const noexcept { return formatId + uint32_t(codes); }
