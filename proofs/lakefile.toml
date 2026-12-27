@@ -1,0 +1,5 @@
+name = "UniformQ4K"
+defaultTargets = ["UniformQ4K"]
+
+[[lean_lib]]
+name = "UniformQ4K"

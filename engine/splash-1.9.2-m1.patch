@@ -1,27 +1,37 @@
 diff --git a/runtime/metal/MetalBackend.hpp b/runtime/metal/MetalBackend.hpp
-index b221a74..713af57 100644
+index b221a74..f4d7453 100644
 --- a/runtime/metal/MetalBackend.hpp
 +++ b/runtime/metal/MetalBackend.hpp
 @@ -21,6 +21,10 @@
  
  namespace splash::metal {
  
-+// Whether overlay.metal lies beside the engine binary: the uniform Q4_K kernels (gguf_decode_sgf_q4k_u8_*), which macOS
-+// compiles at the first use, as the metallib does not hold them.
-+[[nodiscard]] bool overlayKernels();
++// Whether overlay.metal, beside the engine binary, names this kernel in its first line. macOS compiles that file at the
++// first use of one, as the metallib does not hold them: what reads and writes LinearInput::Table16H.
++[[nodiscard]] bool overlayKernel(std::string_view name);
 +
  enum class BufferStorage {
    Shared,
    Private,
 diff --git a/runtime/metal/MetalBackend.mm b/runtime/metal/MetalBackend.mm
-index 0eadf19..f35a661 100644
+index 0eadf19..22eb552 100644
 --- a/runtime/metal/MetalBackend.mm
 +++ b/runtime/metal/MetalBackend.mm
-@@ -353,6 +353,27 @@ NSUInteger apple7Or8ThreadLimit(std::string_view name) noexcept {
+@@ -36,6 +36,9 @@
+ #include <new>
+ #include <optional>
+ #include <sstream>
++#include <set>
++#include <fstream>
++#include <string>
+ #include <string_view>
+ #include <thread>
+ #include <unordered_map>
+@@ -353,6 +356,27 @@ NSUInteger apple7Or8ThreadLimit(std::string_view name) noexcept {
      return 0;
  }
  
-+// The uniform Q4_K kernels, from overlay.metal beside the engine binary.
++// The kernels the metallib does not hold, from overlay.metal beside the engine binary.
 +NSString *overlayPath() {
 +    return [NSBundle.mainBundle.executablePath.stringByDeletingLastPathComponent
 +        stringByAppendingPathComponent:@"overlay.metal"];
@@ -36,7 +46,7 @@ index 0eadf19..f35a661 100644
 +        options.languageVersion = MTLLanguageVersion4_0;
 +        id<MTLLibrary> made = [device newLibraryWithSource:text options:options error:&error];
 +        if (!made) throw MetalBackendError("unable to compile overlay.metal: " + errorDescription(error));
-+        fprintf(stderr, "Uniform Q4_K kernels compiled from overlay.metal\n");
++        fprintf(stderr, "Kernels for uniform Q4_K compiled from overlay.metal\n");
 +        return made;
 +    }();
 +    return library;
@@ -45,28 +55,132 @@ index 0eadf19..f35a661 100644
  // The pipeline of function `name` of `source` at these function constants,
  // and with `stagedExpertTiles` (an instrumented backend's,
  // BackendInstrumentation::stageExpertTiles) kMoeStagedOnly true where the
-@@ -377,6 +398,7 @@ id<MTLComputePipelineState> createPipeline(id<MTLDevice> device, id<MTLLibrary>
+@@ -377,6 +401,7 @@ id<MTLComputePipelineState> createPipeline(id<MTLDevice> device, id<MTLLibrary>
                                             std::string_view name, std::span<const uint32_t> constants,
                                             [[maybe_unused]] bool stagedExpertTiles, bool apple7Or8) {
      NSString *key = checkedNSString(name, "pipeline name");
-+    if (name.starts_with("gguf_decode_sgf_q4k_u8_")) source = overlayLibrary(device);
++    if (overlayKernel(name)) source = overlayLibrary(device);
      if (apple7Or8) {
          NSString *apple7 = [key stringByAppendingString:@"_apple7"];
          if ([source.functionNames containsObject:apple7]) key = apple7;
-@@ -2308,6 +2330,11 @@ void SharedEvent::notify(uint64_t value, std::function<void()> callback) const {
+@@ -2308,6 +2333,18 @@ void SharedEvent::notify(uint64_t value, std::function<void()> callback) const {
                             block:^(id<MTLSharedEvent>, uint64_t) { callback(); }];
  }
  
-+bool overlayKernels() {
-+    static const bool found = [NSFileManager.defaultManager fileExistsAtPath:overlayPath()];
-+    return found;
++bool overlayKernel(std::string_view name) {
++    static const std::set<std::string, std::less<>> names = [] {
++        std::set<std::string, std::less<>> found;
++        std::ifstream file(overlayPath().fileSystemRepresentation);
++        std::string line, word;
++        if (std::getline(file, line) && line.starts_with("// "))
++            for (std::istringstream words(line.substr(3)); words >> word;) found.insert(word);
++        return found;
++    }();
++    return names.contains(name);
 +}
 +
  MetalBuffer::MetalBuffer() = default;
  MetalBuffer::~MetalBuffer() = default;
  MetalBuffer::MetalBuffer(const MetalBuffer &) = default;
+diff --git a/runtime/ops/GDN.cpp b/runtime/ops/GDN.cpp
+index 82c8ef9..17dfa39 100644
+--- a/runtime/ops/GDN.cpp
++++ b/runtime/ops/GDN.cpp
+@@ -294,6 +294,7 @@ PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffer
+                     {tapeBytes, "GDN step tape"}});
+   metal::BufferList bindings{buffers.packed, buffers.convolutionWeights, buffers.decayWeights, buffers.timeBias,
+                              buffers.mixerNorm.buffer, buffers.hidden, buffers.tree, buffers.laneRows};
++  if (isTable16H(input)) input = LinearInput::Plain;
+   const bool prepare = input != LinearInput::Plain;
+   if (prepare) {
+     requireTableScratch(buffers.linearScratch, input, shape.valueHeads * shape.headDimension, rows);
+diff --git a/runtime/ops/HyperConnection.cpp b/runtime/ops/HyperConnection.cpp
+index 86db128..93a63d2 100644
+--- a/runtime/ops/HyperConnection.cpp
++++ b/runtime/ops/HyperConnection.cpp
+@@ -121,7 +121,7 @@ PreparedInput HyperConnection::addLow(metal::CommandGraph &graph, metal::MetalBu
+                                       uint32_t rows, LinearScratch scratch, LinearInput layout) {
+   requireShape(shape);
+   requireBytes(low, bfloat16Bytes(rows, shape.rank), "hyper-connection low");
+-  if (layout == LinearInput::Plain) {
++  if (layout == LinearInput::Plain || isTable16H(layout)) {
+     graph.add("hyper_connection_low", {std::move(low)}, hyperParams(shape, rows),
+               {groups(uint64_t{rows} * shape.rank), 1, 1}, {kThreads, 1, 1});
+     return {};
+@@ -139,7 +139,7 @@ PreparedInput HyperConnection::addMix(metal::CommandGraph &graph, metal::MetalBu
+   requireBytes(normalized, bfloat16Bytes(rows, shape.width()), "hyper-connection normalized");
+   requireBytes(gate, bfloat16Bytes(rows, shape.width()), "hyper-connection gate");
+   requireBytes(mixed, bfloat16Bytes(rows, shape.hidden), "hyper-connection mix");
+-  if (layout == LinearInput::Plain) {
++  if (layout == LinearInput::Plain || isTable16H(layout)) {
+     graph.add("hyper_connection_mix", {std::move(normalized), std::move(gate), std::move(mixed)},
+               hyperParams(shape, rows), {rows, groups(shape.hidden), 1}, {kThreads, 1, 1});
+     return {};
+diff --git a/runtime/ops/Linear.cpp b/runtime/ops/Linear.cpp
+index 3380360..45a76f2 100644
+--- a/runtime/ops/Linear.cpp
++++ b/runtime/ops/Linear.cpp
+@@ -194,7 +194,7 @@ void requireTableScratch(const LinearScratch &scratch, LinearInput layout, uint3
+ }
+ 
+ const char *tableSuffix(LinearInput layout) noexcept {
+-  return layout == LinearInput::Table16F ? "_table16f" : layout == LinearInput::Table16 ? "_table16" : "";
++  return isTable16H(layout) ? "_table16h" : layout == LinearInput::Table16F ? "_table16f" : layout == LinearInput::Table16 ? "_table16" : "";
+ }
+ 
+ LinearInput LinearPlan::input() const noexcept {
+@@ -202,7 +202,7 @@ LinearInput LinearPlan::input() const noexcept {
+ }
+ LinearInput LinearPlan::table() const noexcept {
+   if (passes_ || config_.tile != LinearTile::GgufRegister) return LinearInput::Plain;
+-  return config_.fp32Table ? LinearInput::Table16F : LinearInput::Table16;
++  return config_.halfTable ? LinearInput::Table16H : config_.fp32Table ? LinearInput::Table16F : LinearInput::Table16;
+ }
+ uint64_t LinearPlan::gateScratchBytes() const noexcept {
+   // Each pass's gate rows lie at its first row.
+@@ -318,6 +318,8 @@ LinearPlan Linear::plan(LinearWorkload w, const Projection &p, const Projection
+     selection = {.tile = LinearTile::GgufPrefill, .mmaPrefill = mma()};
+   // A head's rows planned as fewer columns would split more than the whole head, whose scratch they take.
+   if (p.planOutputs() && p.blocks().segments.size() == 1 && selection.mmaPrefill) selection.splits = 1;
++  selection.halfTable = selection.eightRowQ4k && !p.rotation && metal::overlayKernel("decode_linear_gguf_prepare_h") &&
++                        p.oneScaleQ4k() && (!gate || gate->oneScaleQ4k());
+   LinearPlan plan(w, selection, p.destination);
+   plan.rotated_ = static_cast<bool>(p.rotation);
+   if (selection.tile == LinearTile::GgufPrefillInt8 && !p.rotation && !p.lora) plan.int8Input_ = int8TileInput(p);
+diff --git a/runtime/ops/Linear.hpp b/runtime/ops/Linear.hpp
+index 9c21628..6c7f465 100644
+--- a/runtime/ops/Linear.hpp
++++ b/runtime/ops/Linear.hpp
+@@ -208,6 +208,8 @@ struct LinearConfig final {
+   bool fp32Table = false;
+   // The same for at most 8 rows of Q4_K tensors alone, plain or a one-pass gate/up. Its bits are the register tile's.
+   bool eightRowQ4k = false;
++  // The same where every block holds one scale and one min code: reads Table16H. Its bits differ in the last places.
++  bool halfTable = false;
+   // Apple7/8's GgufPrefill: 64-row MMA tiles that read and write the plan's rows alone, so it stores no padding.
+   bool mmaPrefill = false;
+   // GgufStaged of rotated PQ2_0 segments in int8 activations, with one scale per row and rotation block.
+@@ -267,9 +269,17 @@ enum class LinearInput : uint8_t {
+   Int8Tiles = 32,
+   Int8Tiles64 = 64,
+   Table16F,  // Table16's layout of fp32 values, for Apple7/8's register tile
++  // Table16's layout of fp16 values, the odd pairs times 1/16, for Apple7/8's uniform Q4_K kernels. The sums are one per
++  // 256 inputs from the start of the buffer, or Table16's per 32 inputs where the writer sees fewer than 256 at a time.
++  // A plan asks for the first, and takes both. A producer without the kernel writes plain rows.
++  Table16H,
++  Table16HGroups,
+ };
++[[nodiscard]] constexpr bool isTable16H(LinearInput layout) noexcept {
++  return layout == LinearInput::Table16H || layout == LinearInput::Table16HGroups;
++}
+ [[nodiscard]] constexpr bool isTable16(LinearInput layout) noexcept {
+-  return layout == LinearInput::Table16 || layout == LinearInput::Table16F;
++  return layout == LinearInput::Table16 || layout == LinearInput::Table16F || isTable16H(layout);
+ }
+ // How the int8 prefill tile of a segment's kernel format reads its rows.
+ [[nodiscard]] LinearInput int8PrefillInput(uint32_t kernelFormat);
 diff --git a/runtime/ops/LinearGguf.cpp b/runtime/ops/LinearGguf.cpp
-index b1768de..fefaeaa 100644
+index b1768de..1e3d257 100644
 --- a/runtime/ops/LinearGguf.cpp
 +++ b/runtime/ops/LinearGguf.cpp
 @@ -6,6 +6,7 @@
@@ -77,21 +191,56 @@ index b1768de..fefaeaa 100644
  
  #include <algorithm>
  #include <array>
-@@ -818,7 +819,12 @@ void Linear::addGgufRegisterMma(metal::CommandGraph &graph, const LinearBuffers
-   if (b.prepared.layout != LinearInput::Table16F || !b.prepared.source.sameView(b.input))
+@@ -225,6 +226,8 @@ void LinearPlan::requireConfiguration() const {
+         "only a column or int8 staged block gate/up of up to 16 rows runs gate and up in one pass");
+   if ((c.fp32Table && c.tile != LinearTile::GgufRegister) || (c.mmaPrefill && c.tile != LinearTile::GgufPrefill))
+     throw std::invalid_argument("only the register block tile reads an fp32 table, only the prefill one has MMA tiles");
++  if (c.halfTable && (!c.eightRowQ4k || k % 256))
++    throw std::invalid_argument("a table of halves is the eight-row Q4_K kernels', of whole blocks of 256 inputs");
+   if (c.eightRowQ4k && (!c.fp32Table || workload_.rows > GGUF_TABLE16_ROWS ||
+                         !(workload_.epilogue == LinearEpilogue::None || c.oneGateUpPass)))
+     throw std::invalid_argument("the eight-row Q4_K kernels take an fp32 register plan, plain or a one-pass gate/up");
+@@ -813,12 +816,25 @@ void Linear::addGgufRegisterMma(metal::CommandGraph &graph, const LinearBuffers
+           throw std::invalid_argument(std::string("the register tile does not take ") + s.name() + " weights of " +
+                                       std::to_string(s.inputSize) + " inputs in " + std::to_string(config.splits) +
+                                       " splits");
+-  if (plan.table() != LinearInput::Table16F)
+-    throw std::invalid_argument("the fp32 register tile reads an fp32 table");
+-  if (b.prepared.layout != LinearInput::Table16F || !b.prepared.source.sameView(b.input))
++  const bool half = config.halfTable;
++  if (half && !(p.oneScaleQ4k() && (!gate || gate->oneScaleQ4k())))
++    throw std::invalid_argument("the uniform Q4_K kernels take blocks of one scale and one min code");
++  if (plan.table() != (half ? LinearInput::Table16H : LinearInput::Table16F))
++    throw std::invalid_argument("the fp32 register tile reads an fp32 table, the uniform Q4_K one a table of halves");
++  const bool prepared = (half ? isTable16H(b.prepared.layout) : b.prepared.layout == LinearInput::Table16F) &&
++                        b.prepared.source.sameView(b.input);
++  // A simdgroup writes 256 inputs of a row, or 64.
++  if (!prepared && half)
++    graph.add("decode_linear_gguf_prepare_h", {b.input, b.scratch.input, b.scratch.sums}, k, {k / 128, 1, 1},
++              {128, 1, 1});
++  else if (!prepared)
      graph.add("decode_linear_gguf_prepare_f", {b.input, b.scratch.input, b.scratch.sums}, k, {k / 32, lanes, 1},
                {128, 1, 1});
 -  const std::string prefix = "gguf_decode_sgf_", suffix = config.eightRowQ4k ? "_r8" : "_l" + std::to_string(lanes);
-+  const auto oneScale = [](const Projection &q) {
-+    return std::ranges::all_of(q.blocks().segments, [](const QuantizedSegment &s) { return s.oneScaleQ4k(); });
-+  };
-+  const bool uniform = config.eightRowQ4k && metal::overlayKernels() && oneScale(p) && (!gate || oneScale(*gate));
++  const bool groupSums = prepared && b.prepared.layout == LinearInput::Table16HGroups;
 +  const std::string prefix = "gguf_decode_sgf_",
-+                    suffix = uniform ? "_u8" : config.eightRowQ4k ? "_r8" : "_l" + std::to_string(lanes);
++                    suffix = half                 ? groupSums ? "_h8g" : "_h8"
++                             : config.eightRowQ4k ? "_r8"
++                                                  : "_l" + std::to_string(lanes);
    const auto [partials, counters] = splitScratch(b, config.splits);
    if (config.oneGateUpPass) {
      if (segments.size() != 1 || gate->blocks().segments.size() != 1)
-@@ -1202,6 +1208,16 @@ void requireSegmentPlanes(const QuantizedSegment &segment, std::string_view what
+@@ -827,7 +843,8 @@ void Linear::addGgufRegisterMma(metal::CommandGraph &graph, const LinearBuffers
+     graph.add(prefix + u.name() + suffix + "_gu",
+               {b.scratch.input, b.scratch.sums, g.plane0, g.plane1Slot(), g.meta, u.plane0, u.plane1Slot(), u.meta,
+                b.output, partials, counters},
+-              GgufDecodeParams{k, config.splits, n, u.columnOffset}, {u.outputSize / 32, config.splits, 1},
++              GgufDecodeParams{k, config.splits, n, u.columnOffset},
++              {u.outputSize / (half ? 64 : 32), config.splits, 1},
+               {GGUF_REGISTER_THREADS, 1, 1});
+     return;
+   }
+@@ -1202,6 +1219,16 @@ void requireSegmentPlanes(const QuantizedSegment &segment, std::string_view what
    requireBytes(segment.meta, planeBytes(units, rowUnits, format.meta_bytes), name + " meta");
  }
  
@@ -108,6 +257,118 @@ index b1768de..fefaeaa 100644
  QuantizedSegment QuantizedSegment::planes(uint32_t formatId, uint32_t outputSize, uint32_t inputSize,
                                            metal::MetalBuffer plane0, metal::MetalBuffer plane1,
                                            metal::MetalBuffer meta) {
+diff --git a/runtime/ops/Normalization.cpp b/runtime/ops/Normalization.cpp
+index e98a2a8..38cf9b4 100644
+--- a/runtime/ops/Normalization.cpp
++++ b/runtime/ops/Normalization.cpp
+@@ -25,6 +25,15 @@ std::string_view epsilonSuffix(double epsilon) {
+ 
+ } // namespace
+ 
++// A table of halves has kernels for few norms, a simdgroup of which takes 256 of at most 8192 columns.
++static LinearInput halfTableOr(LinearInput layout, const std::string &kernel, uint32_t width) {
++  if (!isTable16H(layout)) return layout;
++  return width % 256 == 0 && width <= 8192 && metal::overlayKernel(kernel) ? LinearInput::Table16H : LinearInput::Plain;
++}
++static metal::DispatchSize tableThreads(LinearInput layout, uint32_t width) {
++  return {isTable16H(layout) ? width / 256 * 32 : 256, 1, 1};
++}
++
+ std::string normKernel(std::string_view name, const NormWeights &weights, uint32_t width) {
+   requireBytes(weights.buffer, weights.bytes(width), "norm weight");
+   return std::string(name) + std::string(epsilonSuffix(weights.epsilon)) + (weights.float32 ? "_f32" : "");
+@@ -56,11 +65,12 @@ PreparedInput Normalization::addRms(metal::CommandGraph &graph, NormRows input,
+     throw std::invalid_argument("a norm writes fp32 rows of fp32 rows alone, without a table");
+   const std::string rowsSuffix =
+       !floatInput ? "" : output.element == FloatOutput::Float32 ? "_f32_rows" : "_f32_input";
++  const std::string tableKernel = normKernel(std::string("norm_rms") + tableSuffix(layout) + "_decode" + rowsSuffix, weight, width);
++  layout = halfTableOr(layout, tableKernel, width);
+   if (layout != LinearInput::Plain) {
+     requireTableScratch(scratch, layout, width, rows);
+-    graph.add(normKernel(std::string("norm_rms") + tableSuffix(layout) + "_decode" + rowsSuffix, weight, width),
+-              {std::move(input.buffer), weight.buffer, output.buffer, scratch.input, scratch.sums}, width,
+-              {rows, 1, 1});
++    graph.add(tableKernel, {std::move(input.buffer), weight.buffer, output.buffer, scratch.input, scratch.sums}, width,
++              {rows, 1, 1}, tableThreads(layout, width));
+     return {std::move(output.buffer), layout};
+   }
+   // The staged kernel is compiled for bf16 rows and SPLASH_RMS_EPSILON alone.
+@@ -101,16 +111,20 @@ PreparedInput Normalization::addRmsResidualRms(metal::CommandGraph &graph, metal
+   if (rows.overlaps(stream, rowBytes, streamBytes) || output.overlaps(stream, rowBytes, streamBytes) ||
+       rows.overlaps(output, rowBytes))
+     throw std::invalid_argument("a norm's stream, rows and output share bytes");
+-  const std::string name = normKernel("norm_rms_residual" + std::string(epsilonSuffix(post.epsilon)) + "_rms" +
+-                                          (layout == LinearInput::Plain ? "" : tableSuffix(layout) + std::string("_decode")),
+-                                      next, width);
++  const auto kernel = [&] {
++    return normKernel("norm_rms_residual" + std::string(epsilonSuffix(post.epsilon)) + "_rms" +
++                          (layout == LinearInput::Plain ? "" : tableSuffix(layout) + std::string("_decode")),
++                      next, width);
++  };
++  layout = halfTableOr(layout, kernel(), width);
++  const std::string name = kernel();
+   metal::BufferList buffers{std::move(rows), post.buffer, std::move(stream), next.buffer, output};
+   if (layout != LinearInput::Plain) {
+     requireTableScratch(scratch, layout, width, rowCount);
+     buffers.push_back(scratch.input);
+     buffers.push_back(scratch.sums);
+   }
+-  graph.add(name, std::move(buffers), width, {rowCount, 1, 1});
++  graph.add(name, std::move(buffers), width, {rowCount, 1, 1}, tableThreads(layout, width));
+   return {std::move(output), layout};
+ }
+ 
+diff --git a/runtime/ops/PagedAttention.cpp b/runtime/ops/PagedAttention.cpp
+index ab6f1cc..ed5a282 100644
+--- a/runtime/ops/PagedAttention.cpp
++++ b/runtime/ops/PagedAttention.cpp
+@@ -647,8 +647,11 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
+   }
+   requireQueries(queries, command, group, plan.layout, reach);
+   // What a kernel does not read is bound to another buffer of the dispatch.
+-  const bool last = output.output == AttentionOutput::Last,
+-             table = !plan.chunk && output.input != LinearInput::Plain;
++  LinearInput layout = plan.chunk ? LinearInput::Plain : output.input;
++  if (isTable16H(layout))
++    layout = metal::overlayKernel(std::string(plan.reducePipeline()) + tableSuffix(layout)) ? LinearInput::Table16HGroups
++                                                                                         : LinearInput::Plain;
++  const bool last = output.output == AttentionOutput::Last, table = layout != LinearInput::Plain;
+   for (const AttentionPlan::Sequence &sequence : planned)
+     if (plan.chunk ? last != plan.lastRows() : last && sequence.firstTile + 1 != sequence.tiles())
+       throw std::invalid_argument("an attention of each sequence's last row takes the plan of its last tiles");
+@@ -657,12 +660,12 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
+   const uint32_t outputRows = last ? static_cast<uint32_t>(sequences.size()) : rows.rows;
+   if (kernel.gated) requireBytes(output.packed, gateBytes(rows.rows, kernel), "attention gate");
+   requireBytes(output.hidden, uint64_t{outputRows} * width * 2, "attention hidden");
+-  if (table) requireTableScratch(output.scratch, output.input, width, outputRows);
++  if (table) requireTableScratch(output.scratch, layout, width, outputRows);
+   const metal::MetalBuffer &gates = kernel.gated ? output.packed : output.hidden;
+   const metal::MetalBuffer &tableInput = table ? output.scratch.input : output.hidden;
+   const metal::MetalBuffer &tableSums = table ? output.scratch.sums : output.hidden;
+   const std::string reducePipeline =
+-      std::string(plan.reducePipeline()) + tableSuffix(table ? output.input : LinearInput::Plain);
++      std::string(plan.reducePipeline()) + tableSuffix(layout);
+   const AttentionWorkspace workspace = plan.workspace();
+   requireBytes(partials, workspace.partialsBytes, "attention partials");
+   requireBytes(statistics, workspace.statisticsBytes, "attention statistics");
+@@ -759,7 +762,7 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
+     for (const AttentionHistory &history : histories)
+       if (!sameLayer(history.kv, layer)) throw std::invalid_argument("a decode step's lanes read one layer");
+     static_cast<void>(encode(plan.dispatches().front(), layer, 0));
+-    return table ? PreparedInput{output.hidden, output.input} : PreparedInput{};
++    return table ? PreparedInput{output.hidden, layout} : PreparedInput{};
+   }
+   // The split writes the rows of single-split sequences itself.
+   const auto encodeChunk = [&](const AttentionPlan::Dispatch &dispatch, SplashKvLayer layer) {
+@@ -858,7 +861,7 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
+       slot = encode(run, layer, slot);
+     }
+   }
+-  return table ? PreparedInput{output.hidden, output.input} : PreparedInput{};
++  return table ? PreparedInput{output.hidden, layout} : PreparedInput{};
+ }
+ 
+ void PagedAttention::addBlockLists(metal::CommandGraph &graph, const metal::MetalBuffer &mask, uint32_t maskWords,
 diff --git a/runtime/ops/UniformQ4K.hpp b/runtime/ops/UniformQ4K.hpp
 new file mode 100644
 index 0000000..851e49c
@@ -140,7 +401,7 @@ index 0000000..851e49c
 +
 +} // namespace splash::ops
 diff --git a/runtime/ops/Weights.hpp b/runtime/ops/Weights.hpp
-index e6fab10..da4cbcf 100644
+index e6fab10..1996e0b 100644
 --- a/runtime/ops/Weights.hpp
 +++ b/runtime/ops/Weights.hpp
 @@ -5,11 +5,13 @@
@@ -168,3 +429,14 @@ index e6fab10..da4cbcf 100644
    // Of split planes: fp32 [outputSize], as gguf_split_norms writes them.
    metal::MetalBuffer norms{};
    [[nodiscard]] uint32_t kernelFormat() const noexcept { return formatId + uint32_t(codes); }
+@@ -210,6 +216,10 @@ public:
+   }
+ 
+   [[nodiscard]] const BlockWeights &blocks() const noexcept { return weights_; }
++  // Every tensor's blocks each hold one scale and one min code.
++  [[nodiscard]] bool oneScaleQ4k() const {
++    return std::ranges::all_of(weights_.segments, [](const QuantizedSegment &s) { return s.oneScaleQ4k(); });
++  }
+   [[nodiscard]] bool isTrellis() const noexcept {
+     return !weights_.segments.empty() && weights_.segments.front().isTrellis();
+   }
